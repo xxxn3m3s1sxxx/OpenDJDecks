@@ -1,13 +1,14 @@
 //! Input (capture) streams, delivered lock-free as interleaved `f32`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
 use crate::devices::{Backend, device_name, find_device, host};
-use crate::{AudioError, Result};
+use crate::{AudioError, Health, Result, STALL_LIMIT};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputConfig {
@@ -31,6 +32,10 @@ pub struct AudioInput {
     pub channels: u16,
     dropped: Arc<AtomicU64>,
     xruns: Arc<AtomicU64>,
+    other_stream_errors: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
+    last_callback_us: Arc<AtomicU64>,
+    epoch: Instant,
 }
 
 impl AudioInput {
@@ -71,6 +76,10 @@ impl AudioInput {
         let (tx, rx) = rtrb::RingBuffer::new(cap.max(1024));
         let dropped = Arc::new(AtomicU64::new(0));
         let xruns = Arc::new(AtomicU64::new(0));
+        let other_stream_errors = Arc::new(AtomicU64::new(0));
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let epoch = Instant::now();
+        let last_callback_us = Arc::new(AtomicU64::new(0));
         let stream = match range.sample_format() {
             SampleFormat::F32 => typed::<f32>(
                 &dev,
@@ -79,6 +88,10 @@ impl AudioInput {
                 tx,
                 dropped.clone(),
                 xruns.clone(),
+                other_stream_errors.clone(),
+                device_lost.clone(),
+                last_callback_us.clone(),
+                epoch,
             ),
             SampleFormat::I32 => typed::<i32>(
                 &dev,
@@ -87,6 +100,10 @@ impl AudioInput {
                 tx,
                 dropped.clone(),
                 xruns.clone(),
+                other_stream_errors.clone(),
+                device_lost.clone(),
+                last_callback_us.clone(),
+                epoch,
             ),
             SampleFormat::I24 => typed::<cpal::I24>(
                 &dev,
@@ -95,6 +112,10 @@ impl AudioInput {
                 tx,
                 dropped.clone(),
                 xruns.clone(),
+                other_stream_errors.clone(),
+                device_lost.clone(),
+                last_callback_us.clone(),
+                epoch,
             ),
             SampleFormat::I16 => typed::<i16>(
                 &dev,
@@ -103,6 +124,10 @@ impl AudioInput {
                 tx,
                 dropped.clone(),
                 xruns.clone(),
+                other_stream_errors.clone(),
+                device_lost.clone(),
+                last_callback_us.clone(),
+                epoch,
             ),
             SampleFormat::U16 => typed::<u16>(
                 &dev,
@@ -111,6 +136,10 @@ impl AudioInput {
                 tx,
                 dropped.clone(),
                 xruns.clone(),
+                other_stream_errors.clone(),
+                device_lost.clone(),
+                last_callback_us.clone(),
+                epoch,
             ),
             other => return Err(AudioError::UnsupportedFormat(format!("{other:?}"))),
         }?;
@@ -123,6 +152,10 @@ impl AudioInput {
                 channels,
                 dropped,
                 xruns,
+                other_stream_errors,
+                device_lost,
+                last_callback_us,
+                epoch,
             },
             rx,
         ))
@@ -136,6 +169,39 @@ impl AudioInput {
     pub fn xruns(&self) -> u64 {
         self.xruns.load(Ordering::Relaxed)
     }
+
+    /// Non-xrun/non-disconnect stream errors seen by the RT error callback.
+    /// Counted lock-free (no allocation/logging in callback) to preserve RT safety.
+    pub fn other_stream_errors(&self) -> u64 {
+        self.other_stream_errors.load(Ordering::Relaxed)
+    }
+
+    /// Whether the backend reported the input device as unavailable.
+    pub fn device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Relaxed)
+    }
+
+    /// Time since the last input callback ended (`None` before the first).
+    pub fn since_last_callback(&self) -> Option<Duration> {
+        let last = self.last_callback_us.load(Ordering::Relaxed);
+        (last > 0).then(|| {
+            self.epoch
+                .elapsed()
+                .saturating_sub(Duration::from_micros(last))
+        })
+    }
+
+    /// Input health, mirroring output stall/loss observability.
+    pub fn health(&self) -> Health {
+        let lost = self.device_lost();
+        let since = self.since_last_callback();
+        match since {
+            _ if lost => Health::Lost,
+            None => Health::Starting,
+            Some(d) if d > STALL_LIMIT => Health::Lost,
+            Some(_) => Health::Running,
+        }
+    }
 }
 
 fn typed<T: SizedSample>(
@@ -145,6 +211,10 @@ fn typed<T: SizedSample>(
     mut tx: rtrb::Producer<f32>,
     dropped: Arc<AtomicU64>,
     xruns: Arc<AtomicU64>,
+    other_stream_errors: Arc<AtomicU64>,
+    device_lost: Arc<AtomicBool>,
+    last_callback_us: Arc<AtomicU64>,
+    epoch: Instant,
 ) -> Result<cpal::Stream>
 where
     f32: FromSample<T>,
@@ -161,12 +231,19 @@ where
                     }
                 }
             }
+            let us = epoch.elapsed().as_micros() as u64;
+            last_callback_us.store(us.max(1), Ordering::Relaxed);
         },
-        move |e: cpal::Error| {
-            if e.kind() == cpal::ErrorKind::Xrun {
+        move |e: cpal::Error| match e.kind() {
+            cpal::ErrorKind::Xrun => {
                 xruns.fetch_add(1, Ordering::Relaxed);
-            } else {
-                tracing::warn!(error = %e, "audio input error");
+            }
+            cpal::ErrorKind::DeviceNotAvailable => {
+                device_lost.store(true, Ordering::Relaxed);
+            }
+            _ => {
+                // No allocation/logging in RT error callback; count for observability.
+                other_stream_errors.fetch_add(1, Ordering::Relaxed);
             }
         },
         None,
