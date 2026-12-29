@@ -399,6 +399,12 @@ pub fn open(target: &std::ffi::OsStr) -> Result<(), Error> {
 }
 
 fn run(cmd: &mut Command, what: &str) -> Result<String, Error> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let out = cmd
         .stdin(Stdio::null())
         .output()
@@ -974,5 +980,63 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         panic!("the app was not started again");
+    }
+
+    #[test]
+    fn stage_archive_extracts_valid_and_cleans_up_corrupt() {
+        let tmp = std::env::temp_dir().join(format!(
+            "od-update-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = if cfg!(windows) {
+            "OpenDJDecks.exe"
+        } else {
+            "OpenDJDecks"
+        };
+
+        let payload = tmp.join("payload");
+        let root = payload.join("OpenDJDecks");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(exe), b"bin").unwrap();
+
+        // Valid archive: extracted staging contains the expected exe and unpack dir is removed.
+        let archive = tmp.join("ok.tar");
+        let status = Command::new(tar_program())
+            .args(["-cf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&payload)
+            .arg("OpenDJDecks")
+            .status()
+            .unwrap();
+        assert!(status.success(), "tar create failed");
+        let staging = tmp.join("staging-ok");
+        stage_archive(&archive, &staging, exe).unwrap();
+        assert!(staging.join(exe).is_file());
+        assert!(!staging.with_file_name("staging-ok.unpack").exists());
+
+        // Corrupt archive: staging and unpack dirs are cleaned up on failure.
+        let bad = tmp.join("bad.tar");
+        std::fs::write(&bad, b"not an archive").unwrap();
+        let staging_bad = tmp.join("staging-bad");
+        let err = stage_archive(&bad, &staging_bad, exe).unwrap_err();
+        match err {
+            Error::Install(_) => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(!staging_bad.exists());
+        assert!(
+            !staging_bad
+                .with_file_name("staging-bad.unpack")
+                .exists()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
